@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import threading
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, ttk
+
+from config.ajustes import Ajustes, guardar_ajustes
+from herramientas import conversor, discos, escaner, modulos
+
+
+class FunkanuxApp(ttk.Frame):
+    def __init__(self, master: tk.Tk, ajustes: Ajustes, base_dir: Path) -> None:
+        super().__init__(master, padding=10)
+        self.ajustes = ajustes
+        self.base_dir = base_dir
+        self.pack(fill="both", expand=True)
+
+        notebook = ttk.Notebook(self)
+        notebook.pack(fill="both", expand=True)
+
+        tab_escaner = ttk.Frame(notebook, padding=12)
+        tab_modulos = ttk.Frame(notebook, padding=12)
+        tab_discos = ttk.Frame(notebook, padding=12)
+        tab_conversor = ttk.Frame(notebook, padding=12)
+        tab_settings = ttk.Frame(notebook, padding=12)
+
+        notebook.add(tab_escaner, text="Escaner")
+        notebook.add(tab_modulos, text="Modulos")
+        notebook.add(tab_discos, text="Discos")
+        notebook.add(tab_conversor, text="Conversor")
+        notebook.add(tab_settings, text="Settings")
+
+        self._build_escaner(tab_escaner)
+        self._build_modulos(tab_modulos)
+        self._build_discos(tab_discos)
+        self._build_conversor(tab_conversor)
+        self._build_settings(tab_settings)
+
+        barra = ttk.Frame(self)
+        barra.pack(fill="x", pady=(10, 2))
+        ttk.Label(barra, text="Salida y estado").pack(side="left")
+        ttk.Button(barra, text="Limpiar", command=self._limpiar_salida).pack(side="right")
+
+        self.salida = tk.Text(self, height=9, wrap="word")
+        self.salida.pack(fill="both", expand=False)
+
+    def log(self, texto: str) -> None:
+        def _append() -> None:
+            self.salida.insert("end", texto.rstrip() + "\n")
+            self.salida.see("end")
+
+        self.after(0, _append)
+
+    def _limpiar_salida(self) -> None:
+        self.salida.delete("1.0", "end")
+
+    def _run_bg(self, fn) -> None:
+        threading.Thread(target=fn, daemon=True).start()
+
+    def _build_escaner(self, parent: ttk.Frame) -> None:
+        self.dev_var = tk.StringVar()
+        self.dpi_var = tk.StringVar(value=str(self.ajustes.dpi_escaner))
+        self.modo_var = tk.StringVar(value=self.ajustes.modo_escaner)
+
+        ttk.Label(parent, text="Dispositivo:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.dev_var, width=40).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        ttk.Button(parent, text="Detectar", command=self._detectar_scanner).grid(row=0, column=2, padx=4)
+
+        ttk.Label(parent, text="DPI:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.dpi_var, width=12).grid(row=1, column=1, sticky="w", padx=4, pady=4)
+
+        ttk.Label(parent, text="Modo:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
+        ttk.Combobox(parent, textvariable=self.modo_var, values=["Color", "Blanco y negro"], width=16).grid(
+            row=2, column=1, sticky="w", padx=4, pady=4
+        )
+
+        ttk.Button(parent, text="Escanear", command=self._escanear).grid(row=3, column=0, pady=10, sticky="w")
+
+    def _detectar_scanner(self) -> None:
+        def job() -> None:
+            ok, msg = escaner.detectar_escaneres()
+            self.log(f"[Escaner] {'OK' if ok else 'ERROR'}: {msg}")
+
+        self._run_bg(job)
+
+    def _escanear(self) -> None:
+        dev = self.dev_var.get().strip()
+        modo = self.modo_var.get().strip()
+        try:
+            dpi = int(self.dpi_var.get().strip())
+        except ValueError:
+            self.log("[Escaner] DPI inválido.")
+            return
+        salida = escaner.siguiente_ruta_incremental(Path(self.ajustes.carpeta_salida))
+
+        def job() -> None:
+            ok, msg = escaner.escanear_documento(dev, salida, dpi=dpi, modo=modo)
+            self.log(f"[Escaner] {'OK' if ok else 'ERROR'}: {msg}")
+
+        self._run_bg(job)
+
+    def _build_modulos(self, parent: ttk.Frame) -> None:
+        carpeta = self.base_dir / "modulos"
+        scripts = [p.name for p in modulos.listar_scripts(carpeta)]
+        self.script_var = tk.StringVar(value=scripts[0] if scripts else "01_diagnostico.sh")
+        self.args_var = tk.StringVar(value=self.ajustes.arg_modulos)
+
+        ttk.Label(parent, text="Script:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ttk.Combobox(parent, textvariable=self.script_var, values=scripts, width=32).grid(
+            row=0, column=1, sticky="w", padx=4, pady=4
+        )
+        ttk.Label(parent, text="Argumentos:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.args_var, width=34).grid(row=1, column=1, sticky="w", padx=4, pady=4)
+        ttk.Button(parent, text="Ejecutar", command=self._ejecutar_script).grid(row=2, column=0, pady=10, sticky="w")
+
+    def _ejecutar_script(self) -> None:
+        script = self.base_dir / "modulos" / self.script_var.get().strip()
+        args = self.args_var.get()
+
+        def job() -> None:
+            ok, msg = modulos.ejecutar_script(script, args)
+            self.log(f"[Modulos] {'OK' if ok else 'ERROR'}\n{msg}")
+
+        self._run_bg(job)
+
+    def _build_discos(self, parent: ttk.Frame) -> None:
+        self.mb_var = tk.StringVar(value="64")
+        ttk.Button(parent, text="Listar discos", command=self._listar_discos).grid(row=0, column=0, padx=4, pady=4)
+        ttk.Label(parent, text="MB prueba I/O:").grid(row=0, column=1, padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.mb_var, width=8).grid(row=0, column=2, padx=4, pady=4)
+        ttk.Button(parent, text="Probar I/O", command=self._probar_io).grid(row=0, column=3, padx=4, pady=4)
+
+    def _listar_discos(self) -> None:
+        def job() -> None:
+            ok, msg = discos.listar_discos()
+            self.log(f"[Discos] {'OK' if ok else 'ERROR'}\n{msg}")
+
+        self._run_bg(job)
+
+    def _probar_io(self) -> None:
+        try:
+            mb = int(self.mb_var.get().strip())
+        except ValueError:
+            self.log("[Discos] Cantidad de MB inválida.")
+            return
+
+        def job() -> None:
+            ok, msg = discos.prueba_lectura_escritura(mb)
+            self.log(f"[Discos] {'OK' if ok else 'ERROR'}: {msg}")
+
+        self._run_bg(job)
+
+    def _build_conversor(self, parent: ttk.Frame) -> None:
+        self.origen_var = tk.StringVar()
+        self.fmt_var = tk.StringVar(value="pdf")
+
+        ttk.Label(parent, text="Archivo:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.origen_var, width=42).grid(row=0, column=1, padx=4, pady=4)
+        ttk.Button(parent, text="Buscar", command=self._elegir_archivo).grid(row=0, column=2, padx=4)
+
+        ttk.Label(parent, text="Formato destino:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        ttk.Combobox(
+            parent,
+            textvariable=self.fmt_var,
+            values=["pdf", "docx", "odt", "jpg", "png"],
+            width=12,
+        ).grid(row=1, column=1, sticky="w", padx=4, pady=4)
+        ttk.Button(parent, text="Convertir", command=self._convertir).grid(row=2, column=0, pady=10, sticky="w")
+
+    def _elegir_archivo(self) -> None:
+        ruta = filedialog.askopenfilename(initialdir=str(Path.home()))
+        if ruta:
+            self.origen_var.set(ruta)
+
+    def _convertir(self) -> None:
+        origen = Path(self.origen_var.get().strip())
+        fmt = self.fmt_var.get().strip().lower()
+        salida_dir = Path(self.ajustes.carpeta_salida)
+
+        def job() -> None:
+            if fmt in {"jpg", "jpeg", "png", "webp"} and origen.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                destino = salida_dir / f"{origen.stem}.{fmt}"
+                ok, msg = conversor.convertir_imagen(origen, destino)
+            else:
+                ok, msg = conversor.convertir_documento(origen, salida_dir, fmt)
+            self.log(f"[Conversor] {'OK' if ok else 'ERROR'}: {msg}")
+
+        self._run_bg(job)
+
+    def _build_settings(self, parent: ttk.Frame) -> None:
+        self.cfg_dpi = tk.StringVar(value=str(self.ajustes.dpi_escaner))
+        self.cfg_carpeta = tk.StringVar(value=self.ajustes.carpeta_salida)
+        self.cfg_args = tk.StringVar(value=self.ajustes.arg_modulos)
+
+        ttk.Label(parent, text="DPI por defecto:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.cfg_dpi, width=10).grid(row=0, column=1, sticky="w", padx=4, pady=4)
+
+        ttk.Label(parent, text="Carpeta salida:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.cfg_carpeta, width=42).grid(row=1, column=1, sticky="w", padx=4, pady=4)
+
+        ttk.Label(parent, text="Args módulos:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
+        ttk.Entry(parent, textvariable=self.cfg_args, width=32).grid(row=2, column=1, sticky="w", padx=4, pady=4)
+
+        ttk.Button(parent, text="Guardar ajustes", command=self._guardar_settings).grid(
+            row=3, column=0, pady=10, sticky="w"
+        )
+
+    def _guardar_settings(self) -> None:
+        try:
+            self.ajustes.dpi_escaner = int(self.cfg_dpi.get().strip())
+        except ValueError:
+            self.log("[Settings] DPI inválido.")
+            return
+        self.ajustes.carpeta_salida = self.cfg_carpeta.get().strip()
+        self.ajustes.arg_modulos = self.cfg_args.get().strip()
+        guardar_ajustes(self.ajustes)
+        self.log(f"[Settings] Guardado en ~/.config/funkanux/config.json")
