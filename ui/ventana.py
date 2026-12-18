@@ -14,6 +14,8 @@ class FunkanuxApp(ttk.Frame):
         super().__init__(master, padding=10)
         self.ajustes = ajustes
         self.base_dir = base_dir
+        self._dispositivos: list[escaner.DispositivoEscaner] = []
+        self.ultimo_escaneo: Path | None = None
         self.pack(fill="both", expand=True)
 
         notebook = ttk.Notebook(self)
@@ -58,47 +60,151 @@ class FunkanuxApp(ttk.Frame):
     def _run_bg(self, fn) -> None:
         threading.Thread(target=fn, daemon=True).start()
 
+    def _carpeta_escaneo_activa(self) -> Path:
+        if self.usar_otra_carpeta_var.get():
+            custom = self.otra_carpeta_var.get().strip()
+            if custom:
+                return Path(custom).expanduser()
+        return Path(self.ajustes.carpeta_salida).expanduser()
+
+    def _dispositivo_seleccionado(self) -> str:
+        etiqueta = self.dev_label_var.get().strip()
+        for disp in self._dispositivos:
+            if disp.etiqueta == etiqueta:
+                return disp.device_id
+        return ""
+
     def _build_escaner(self, parent: ttk.Frame) -> None:
-        self.dev_var = tk.StringVar()
+        parent.columnconfigure(1, weight=1)
+
+        self.dev_label_var = tk.StringVar()
         self.dpi_var = tk.StringVar(value=str(self.ajustes.dpi_escaner))
         self.modo_var = tk.StringVar(value=self.ajustes.modo_escaner)
+        self.usar_otra_carpeta_var = tk.BooleanVar(value=False)
+        self.otra_carpeta_var = tk.StringVar(value=self.ajustes.carpeta_salida)
 
-        ttk.Label(parent, text="Dispositivo:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
-        ttk.Entry(parent, textvariable=self.dev_var, width=40).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        ttk.Label(parent, text="Impresora / Escáner:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
+        self.dev_combo = ttk.Combobox(
+            parent,
+            textvariable=self.dev_label_var,
+            state="readonly",
+            width=42,
+        )
+        self.dev_combo.grid(row=0, column=1, sticky="ew", padx=4, pady=4)
         ttk.Button(parent, text="Detectar", command=self._detectar_scanner).grid(row=0, column=2, padx=4)
 
         ttk.Label(parent, text="DPI:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
         ttk.Entry(parent, textvariable=self.dpi_var, width=12).grid(row=1, column=1, sticky="w", padx=4, pady=4)
 
         ttk.Label(parent, text="Modo:").grid(row=2, column=0, sticky="w", padx=4, pady=4)
-        ttk.Combobox(parent, textvariable=self.modo_var, values=["Color", "Blanco y negro"], width=16).grid(
-            row=2, column=1, sticky="w", padx=4, pady=4
-        )
+        ttk.Combobox(
+            parent,
+            textvariable=self.modo_var,
+            values=["Color", "Blanco y negro"],
+            state="readonly",
+            width=16,
+        ).grid(row=2, column=1, sticky="w", padx=4, pady=4)
 
-        ttk.Button(parent, text="Escanear", command=self._escanear).grid(row=3, column=0, pady=10, sticky="w")
+        ttk.Checkbutton(
+            parent,
+            text="Guardar en otra carpeta",
+            variable=self.usar_otra_carpeta_var,
+            command=self._toggle_otra_carpeta,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", padx=4, pady=(8, 4))
+
+        self.entry_otra_carpeta = ttk.Entry(parent, textvariable=self.otra_carpeta_var, state="disabled")
+        self.entry_otra_carpeta.grid(row=4, column=0, columnspan=2, sticky="ew", padx=4, pady=2)
+        self.btn_elegir_carpeta = ttk.Button(
+            parent,
+            text="Elegir carpeta",
+            command=self._elegir_carpeta_escaneo,
+            state="disabled",
+        )
+        self.btn_elegir_carpeta.grid(row=4, column=2, padx=4)
+
+        acciones = ttk.Frame(parent)
+        acciones.grid(row=5, column=0, columnspan=3, sticky="w", pady=(12, 4))
+        ttk.Button(acciones, text="Escanear", command=self._escanear).pack(side="left", padx=(0, 6))
+        ttk.Button(acciones, text="Abrir carpeta", command=self._abrir_carpeta_escaneo).pack(side="left", padx=(0, 6))
+        self.btn_abrir_archivo = ttk.Button(
+            acciones,
+            text="Abrir último archivo",
+            command=self._abrir_ultimo_escaneo,
+            state="disabled",
+        )
+        self.btn_abrir_archivo.pack(side="left")
+
+    def _toggle_otra_carpeta(self) -> None:
+        estado = "normal" if self.usar_otra_carpeta_var.get() else "disabled"
+        self.entry_otra_carpeta.configure(state=estado)
+        self.btn_elegir_carpeta.configure(state=estado)
+
+    def _elegir_carpeta_escaneo(self) -> None:
+        inicial = self.otra_carpeta_var.get().strip() or str(Path.home())
+        carpeta = filedialog.askdirectory(initialdir=inicial)
+        if carpeta:
+            self.otra_carpeta_var.set(carpeta)
 
     def _detectar_scanner(self) -> None:
         def job() -> None:
-            ok, msg = escaner.detectar_escaneres()
-            self.log(f"[Escaner] {'OK' if ok else 'ERROR'}: {msg}")
+            ok, dispositivos, msg = escaner.listar_dispositivos_escaner()
+
+            def _apply() -> None:
+                self._dispositivos = dispositivos
+                etiquetas = [d.etiqueta for d in dispositivos]
+                self.dev_combo["values"] = etiquetas
+                if etiquetas:
+                    self.dev_label_var.set(etiquetas[0])
+                    self.log(f"[Escaner] {msg} Seleccionado: {etiquetas[0]}")
+                else:
+                    self.dev_label_var.set("")
+                    self.log(f"[Escaner] {'OK' if ok else 'ERROR'}: {msg}")
+
+            self.after(0, _apply)
 
         self._run_bg(job)
 
     def _escanear(self) -> None:
-        dev = self.dev_var.get().strip()
+        dev_id = self._dispositivo_seleccionado()
+        etiqueta = self.dev_label_var.get().strip()
+        if not dev_id:
+            self.log("[Escaner] Primero pulsa Detectar y selecciona una impresora.")
+            return
         modo = self.modo_var.get().strip()
         try:
             dpi = int(self.dpi_var.get().strip())
         except ValueError:
             self.log("[Escaner] DPI inválido.")
             return
-        salida = escaner.siguiente_ruta_incremental(Path(self.ajustes.carpeta_salida))
+        carpeta_destino = self._carpeta_escaneo_activa()
+        salida = escaner.siguiente_ruta_incremental(carpeta_destino)
 
         def job() -> None:
-            ok, msg = escaner.escanear_documento(dev, salida, dpi=dpi, modo=modo)
-            self.log(f"[Escaner] {'OK' if ok else 'ERROR'}: {msg}")
+            ok, msg = escaner.escanear_documento(dev_id, salida, dpi=dpi, modo=modo)
+
+            def _finish() -> None:
+                if ok:
+                    self.ultimo_escaneo = salida
+                    self.btn_abrir_archivo.configure(state="normal")
+                    self.log(f"[Escaner] OK ({etiqueta}): {msg}")
+                else:
+                    self.log(f"[Escaner] ERROR ({etiqueta}): {msg}")
+
+            self.after(0, _finish)
 
         self._run_bg(job)
+
+    def _abrir_carpeta_escaneo(self) -> None:
+        carpeta = self._carpeta_escaneo_activa()
+        ok, msg = escaner.abrir_en_sistema(carpeta)
+        self.log(f"[Escaner] {'OK' if ok else 'ERROR'}: {msg}")
+
+    def _abrir_ultimo_escaneo(self) -> None:
+        if not self.ultimo_escaneo:
+            self.log("[Escaner] Aún no hay un archivo escaneado en esta sesión.")
+            return
+        ok, msg = escaner.abrir_en_sistema(self.ultimo_escaneo)
+        self.log(f"[Escaner] {'OK' if ok else 'ERROR'}: {msg}")
 
     def _build_modulos(self, parent: ttk.Frame) -> None:
         carpeta = self.base_dir / "modulos"
@@ -107,7 +213,7 @@ class FunkanuxApp(ttk.Frame):
         self.args_var = tk.StringVar(value=self.ajustes.arg_modulos)
 
         ttk.Label(parent, text="Script:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
-        ttk.Combobox(parent, textvariable=self.script_var, values=scripts, width=32).grid(
+        ttk.Combobox(parent, textvariable=self.script_var, values=scripts, state="readonly", width=32).grid(
             row=0, column=1, sticky="w", padx=4, pady=4
         )
         ttk.Label(parent, text="Argumentos:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
@@ -164,6 +270,7 @@ class FunkanuxApp(ttk.Frame):
             parent,
             textvariable=self.fmt_var,
             values=["pdf", "docx", "odt", "jpg", "png"],
+            state="readonly",
             width=12,
         ).grid(row=1, column=1, sticky="w", padx=4, pady=4)
         ttk.Button(parent, text="Convertir", command=self._convertir).grid(row=2, column=0, pady=10, sticky="w")
@@ -176,7 +283,7 @@ class FunkanuxApp(ttk.Frame):
     def _convertir(self) -> None:
         origen = Path(self.origen_var.get().strip())
         fmt = self.fmt_var.get().strip().lower()
-        salida_dir = Path(self.ajustes.carpeta_salida)
+        salida_dir = Path(self.ajustes.carpeta_salida).expanduser()
 
         def job() -> None:
             if fmt in {"jpg", "jpeg", "png", "webp"} and origen.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
@@ -215,4 +322,4 @@ class FunkanuxApp(ttk.Frame):
         self.ajustes.carpeta_salida = self.cfg_carpeta.get().strip()
         self.ajustes.arg_modulos = self.cfg_args.get().strip()
         guardar_ajustes(self.ajustes)
-        self.log(f"[Settings] Guardado en ~/.config/funkanux/config.json")
+        self.log("[Settings] Guardado en ~/.config/funkanux/config.json")
