@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 import threading
 import tkinter as tk
 from pathlib import Path
@@ -16,6 +18,7 @@ class FunkanuxApp(ttk.Frame):
         self.base_dir = base_dir
         self._dispositivos: list[escaner.DispositivoEscaner] = []
         self.ultimo_escaneo: Path | None = None
+        self.ultimo_convertido: Path | None = None
         self.pack(fill="both", expand=True)
 
         notebook = ttk.Notebook(self)
@@ -60,9 +63,56 @@ class FunkanuxApp(ttk.Frame):
     def _run_bg(self, fn) -> None:
         threading.Thread(target=fn, daemon=True).start()
 
+    def _ocultar_dotfiles_tk(self) -> None:
+        try:
+            self.tk.call("set", "::tk::dialog::file::showHiddenVar", 0)
+        except tk.TclError:
+            pass
+
+    def _pedir_archivo(self, inicial: Path, filetypes: list[tuple[str, str]]) -> str:
+        if shutil.which("zenity"):
+            filtros_zenity = [
+                "--file-filter=Documentos e imágenes | *.pdf *.doc *.docx *.odt *.xls *.xlsx *.ods *.ppt *.pptx *.odp *.txt *.csv *.png *.jpg *.jpeg *.webp",
+                "--file-filter=Documentos (LibreOffice) | *.doc *.docx *.odt *.xls *.xlsx *.ods *.ppt *.pptx *.odp *.txt *.csv",
+                "--file-filter=Imágenes | *.png *.jpg *.jpeg *.webp",
+                "--file-filter=Todos los archivos | *",
+            ]
+            cmd = ["zenity", "--file-selection", f"--filename={inicial}/", *filtros_zenity]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if proc.returncode == 0:
+                    return proc.stdout.strip()
+                return ""
+            except Exception:
+                pass
+
+        self._ocultar_dotfiles_tk()
+        return filedialog.askopenfilename(initialdir=str(inicial), filetypes=filetypes)
+
+    def _pedir_carpeta(self, inicial: Path) -> str:
+        if shutil.which("zenity"):
+            cmd = ["zenity", "--file-selection", "--directory", f"--filename={inicial}/"]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+                if proc.returncode == 0:
+                    return proc.stdout.strip()
+                return ""
+            except Exception:
+                pass
+
+        self._ocultar_dotfiles_tk()
+        return filedialog.askdirectory(initialdir=str(inicial))
+
     def _carpeta_escaneo_activa(self) -> Path:
         if self.usar_otra_carpeta_var.get():
             custom = self.otra_carpeta_var.get().strip()
+            if custom:
+                return Path(custom).expanduser()
+        return Path(self.ajustes.carpeta_salida).expanduser()
+
+    def _carpeta_conversion_activa(self) -> Path:
+        if self.usar_otra_carpeta_conv_var.get():
+            custom = self.otra_carpeta_conv_var.get().strip()
             if custom:
                 return Path(custom).expanduser()
         return Path(self.ajustes.carpeta_salida).expanduser()
@@ -140,8 +190,8 @@ class FunkanuxApp(ttk.Frame):
         self.btn_elegir_carpeta.configure(state=estado)
 
     def _elegir_carpeta_escaneo(self) -> None:
-        inicial = self.otra_carpeta_var.get().strip() or str(Path.home())
-        carpeta = filedialog.askdirectory(initialdir=inicial)
+        inicial = Path(self.otra_carpeta_var.get().strip() or str(Path.home())).expanduser()
+        carpeta = self._pedir_carpeta(inicial)
         if carpeta:
             self.otra_carpeta_var.set(carpeta)
 
@@ -152,7 +202,7 @@ class FunkanuxApp(ttk.Frame):
             def _apply() -> None:
                 self._dispositivos = dispositivos
                 etiquetas = [d.etiqueta for d in dispositivos]
-                self.dev_combo["values"] = etiquetas
+                self.dev_combo.configure(values=etiquetas)
                 if etiquetas:
                     self.dev_label_var.set(etiquetas[0])
                     self.log(f"[Escaner] {msg} Seleccionado: {etiquetas[0]}")
@@ -258,42 +308,161 @@ class FunkanuxApp(ttk.Frame):
         self._run_bg(job)
 
     def _build_conversor(self, parent: ttk.Frame) -> None:
+        parent.columnconfigure(1, weight=1)
+
         self.origen_var = tk.StringVar()
-        self.fmt_var = tk.StringVar(value="pdf")
+        self.fmt_var = tk.StringVar(value="")
+        self.usar_otra_carpeta_conv_var = tk.BooleanVar(value=False)
+        self.otra_carpeta_conv_var = tk.StringVar(value=self.ajustes.carpeta_salida)
 
         ttk.Label(parent, text="Archivo:").grid(row=0, column=0, sticky="w", padx=4, pady=4)
-        ttk.Entry(parent, textvariable=self.origen_var, width=42).grid(row=0, column=1, padx=4, pady=4)
+        entry_origen = ttk.Entry(parent, textvariable=self.origen_var, width=42)
+        entry_origen.grid(row=0, column=1, sticky="ew", padx=4, pady=4)
+        entry_origen.bind("<FocusOut>", lambda _e: self._actualizar_formatos_conversor())
         ttk.Button(parent, text="Buscar", command=self._elegir_archivo).grid(row=0, column=2, padx=4)
 
         ttk.Label(parent, text="Formato destino:").grid(row=1, column=0, sticky="w", padx=4, pady=4)
-        ttk.Combobox(
+        self.fmt_combo = ttk.Combobox(
             parent,
             textvariable=self.fmt_var,
-            values=["pdf", "docx", "odt", "jpg", "png"],
-            state="readonly",
-            width=12,
-        ).grid(row=1, column=1, sticky="w", padx=4, pady=4)
-        ttk.Button(parent, text="Convertir", command=self._convertir).grid(row=2, column=0, pady=10, sticky="w")
+            values=[],
+            state="disabled",
+            width=18,
+            postcommand=self._actualizar_formatos_conversor,
+        )
+        self.fmt_combo.grid(row=1, column=1, sticky="w", padx=4, pady=4)
+        self.origen_var.trace_add("write", self._actualizar_formatos_conversor)
+
+        ttk.Checkbutton(
+            parent,
+            text="Guardar en otra carpeta",
+            variable=self.usar_otra_carpeta_conv_var,
+            command=self._toggle_otra_carpeta_conv,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", padx=4, pady=(8, 4))
+
+        self.entry_otra_carpeta_conv = ttk.Entry(
+            parent,
+            textvariable=self.otra_carpeta_conv_var,
+            state="disabled",
+        )
+        self.entry_otra_carpeta_conv.grid(row=3, column=0, columnspan=2, sticky="ew", padx=4, pady=2)
+        self.btn_elegir_carpeta_conv = ttk.Button(
+            parent,
+            text="Elegir carpeta",
+            command=self._elegir_carpeta_conv,
+            state="disabled",
+        )
+        self.btn_elegir_carpeta_conv.grid(row=3, column=2, padx=4)
+
+        acciones = ttk.Frame(parent)
+        acciones.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 4))
+        self.btn_convertir = ttk.Button(acciones, text="Convertir", command=self._convertir, state="disabled")
+        self.btn_convertir.pack(side="left", padx=(0, 6))
+        ttk.Button(acciones, text="Abrir carpeta", command=self._abrir_carpeta_conv).pack(side="left", padx=(0, 6))
+        self.btn_abrir_convertido = ttk.Button(
+            acciones,
+            text="Abrir último convertido",
+            command=self._abrir_ultimo_convertido,
+            state="disabled",
+        )
+        self.btn_abrir_convertido.pack(side="left")
+
+    def _actualizar_formatos_conversor(self, *_args: object) -> None:
+        ruta_txt = self.origen_var.get().strip()
+        if not ruta_txt:
+            self.fmt_combo.configure(values=[], state="disabled")
+            self.fmt_var.set("")
+            self.btn_convertir.configure(state="disabled")
+            return
+
+        origen = Path(ruta_txt).expanduser()
+        opciones = conversor.formatos_destino_para(origen)
+
+        self.fmt_combo.configure(values=opciones)
+        if opciones:
+            self.fmt_combo.configure(state="readonly")
+            if self.fmt_var.get().lower() not in opciones:
+                self.fmt_var.set(opciones[0])
+            self.btn_convertir.configure(state="normal")
+        else:
+            self.fmt_combo.configure(state="disabled")
+            self.fmt_var.set("Sin conversión directa")
+            self.btn_convertir.configure(state="disabled")
+
+    def _toggle_otra_carpeta_conv(self) -> None:
+        estado = "normal" if self.usar_otra_carpeta_conv_var.get() else "disabled"
+        self.entry_otra_carpeta_conv.configure(state=estado)
+        self.btn_elegir_carpeta_conv.configure(state=estado)
+
+    def _elegir_carpeta_conv(self) -> None:
+        inicial = Path(self.otra_carpeta_conv_var.get().strip() or str(Path.home())).expanduser()
+        carpeta = self._pedir_carpeta(inicial)
+        if carpeta:
+            self.otra_carpeta_conv_var.set(carpeta)
 
     def _elegir_archivo(self) -> None:
-        ruta = filedialog.askopenfilename(initialdir=str(Path.home()))
+        descargas = Path.home() / "Descargas"
+        inicial = descargas if descargas.exists() else Path.home()
+        filetypes = [
+            (
+                "Documentos e imágenes",
+                "*.pdf *.doc *.docx *.odt *.xls *.xlsx *.ods *.ppt *.pptx *.odp *.txt *.csv *.png *.jpg *.jpeg *.webp",
+            ),
+            ("Documentos (LibreOffice)", "*.doc *.docx *.odt *.xls *.xlsx *.ods *.ppt *.pptx *.odp *.txt *.csv"),
+            ("Imágenes", "*.png *.jpg *.jpeg *.webp"),
+            ("Todos los archivos", "*.*"),
+        ]
+        ruta = self._pedir_archivo(inicial, filetypes)
         if ruta:
             self.origen_var.set(ruta)
+            self._actualizar_formatos_conversor()
 
     def _convertir(self) -> None:
-        origen = Path(self.origen_var.get().strip())
+        origen_texto = self.origen_var.get().strip()
+        if not origen_texto:
+            self.log("[Conversor] Selecciona un archivo antes de convertir.")
+            return
+        origen = Path(origen_texto).expanduser()
         fmt = self.fmt_var.get().strip().lower()
-        salida_dir = Path(self.ajustes.carpeta_salida).expanduser()
+        ok_val, msg_val = conversor.validar_conversion(origen, fmt)
+        if not ok_val:
+            self.log(f"[Conversor] Aviso: {msg_val}")
+            return
+        salida_dir = self._carpeta_conversion_activa()
+
+        self.btn_convertir.configure(state="disabled")
 
         def job() -> None:
-            if fmt in {"jpg", "jpeg", "png", "webp"} and origen.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
-                destino = salida_dir / f"{origen.stem}.{fmt}"
-                ok, msg = conversor.convertir_imagen(origen, destino)
+            es_img_origen = origen.suffix.lower().lstrip(".") in conversor.FORMATOS_IMAGEN
+            es_img_destino = fmt in conversor.FORMATOS_IMAGEN
+            if es_img_origen and es_img_destino:
+                destino = conversor.siguiente_ruta_conversion(salida_dir, origen.stem, fmt)
+                ok, ruta_out, msg = conversor.convertir_imagen(origen, destino)
             else:
-                ok, msg = conversor.convertir_documento(origen, salida_dir, fmt)
-            self.log(f"[Conversor] {'OK' if ok else 'ERROR'}: {msg}")
+                ok, ruta_out, msg = conversor.convertir_documento(origen, salida_dir, fmt)
+
+            def _finish() -> None:
+                self._actualizar_formatos_conversor()
+                if ok and ruta_out and ruta_out.exists():
+                    self.ultimo_convertido = ruta_out
+                    self.btn_abrir_convertido.configure(state="normal")
+                self.log(f"[Conversor] {'OK' if ok else 'ERROR'}: {msg}")
+
+            self.after(0, _finish)
 
         self._run_bg(job)
+
+    def _abrir_carpeta_conv(self) -> None:
+        carpeta = self._carpeta_conversion_activa()
+        ok, msg = escaner.abrir_en_sistema(carpeta)
+        self.log(f"[Conversor] {'OK' if ok else 'ERROR'}: {msg}")
+
+    def _abrir_ultimo_convertido(self) -> None:
+        if not self.ultimo_convertido:
+            self.log("[Conversor] Aún no hay un archivo convertido en esta sesión.")
+            return
+        ok, msg = escaner.abrir_en_sistema(self.ultimo_convertido)
+        self.log(f"[Conversor] {'OK' if ok else 'ERROR'}: {msg}")
 
     def _build_settings(self, parent: ttk.Frame) -> None:
         self.cfg_dpi = tk.StringVar(value=str(self.ajustes.dpi_escaner))
